@@ -1,0 +1,67 @@
+name: Fetch OneDrive Excel
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 */6 * * *"
+
+permissions:
+  contents: write
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+
+      - name: Download Excel
+        env:
+          ONEDRIVE_URL: ${{ secrets.ONEDRIVE_URL }}
+        run: |
+          set -euo pipefail
+          FILE=report.xlsx
+          rm -f "$FILE"
+
+          [ -n "$ONEDRIVE_URL" ] || { echo "未设置 ONEDRIVE_URL"; exit 1; }
+
+          URL=$(python3 - "$ONEDRIVE_URL" <<'PY'
+          import sys
+          from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
+          p = urlparse(sys.argv[1])
+          q = dict(parse_qsl(p.query))
+          q["download"] = "1"
+          print(urlunparse(p._replace(query=urlencode(q))))
+          PY
+          )
+
+          curl -L --fail --retry 2 -A "Mozilla/5.0" "$URL" -o "$FILE" || true
+
+          if ! unzip -t "$FILE" >/dev/null 2>&1; then
+            SHARE=$(python3 - "$ONEDRIVE_URL" <<'PY'
+          import base64, sys
+          print("u!" + base64.urlsafe_b64encode(sys.argv[1].encode()).decode().rstrip("="))
+          PY
+          )
+            curl -L --fail --retry 2 -A "Mozilla/5.0" \
+              "https://api.onedrive.com/v1.0/shares/${SHARE}/root/content" -o "$FILE" || true
+          fi
+
+          unzip -t "$FILE" >/dev/null || {
+            echo "下载失败：没有拿到有效 xlsx。请确认 OneDrive 链接允许任何人查看。"
+            file "$FILE" || true
+            exit 1
+          }
+
+      - name: Commit Excel
+        run: |
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$GITHUB_REF_NAME"
+          git add report.xlsx
+          git diff --cached --quiet || {
+            git commit -m "chore: update report"
+            git push origin "$GITHUB_REF_NAME"
+          }
